@@ -7,10 +7,8 @@ dotenv.config();
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-// Guardamos el historial reciente de cada cliente en memoria
 const sesionesClientes = new Map();
 
-// Definición de herramientas para Gemini
 const herramientasFerreteria = [
   {
     functionDeclarations: [
@@ -40,20 +38,30 @@ const herramientasFerreteria = [
   }
 ];
 
+// Recorta el historial de forma segura sin romper pares de functionCall / functionResponse
+function limpiarHistorialSeguro(historial) {
+  while (historial.length > 10) {
+    historial.shift();
+  }
+  // Garantiza que el primer elemento siempre sea un mensaje de texto real del usuario
+  while (
+    historial.length > 0 &&
+    (historial[0].role !== 'user' || !historial[0].parts?.[0]?.text)
+  ) {
+    historial.shift();
+  }
+}
+
 export async function generarRespuestaIA(telefonoCliente, mensajeUsuario) {
+  if (!sesionesClientes.has(telefonoCliente)) {
+    sesionesClientes.set(telefonoCliente, []);
+  }
+
+  const historial = sesionesClientes.get(telefonoCliente);
+  historial.push({ role: 'user', parts: [{ text: mensajeUsuario }] });
+  limpiarHistorialSeguro(historial);
+
   try {
-    if (!sesionesClientes.has(telefonoCliente)) {
-      sesionesClientes.set(telefonoCliente, []);
-    }
-
-    const historial = sesionesClientes.get(telefonoCliente);
-    historial.push({ role: 'user', parts: [{ text: mensajeUsuario }] });
-
-    // Limitar historial a los últimos 10 mensajes para ahorrar tokens
-    if (historial.length > 10) {
-      historial.splice(0, historial.length - 10);
-    }
-
     let response = await ai.models.generateContent({
       model: 'gemini-3.5-flash-lite',
       contents: historial,
@@ -64,8 +72,10 @@ export async function generarRespuestaIA(telefonoCliente, mensajeUsuario) {
       }
     });
 
-    // Verificar si Gemini pidió ejecutar alguna función
-    if (response.functionCalls && response.functionCalls.length > 0) {
+    // Bucle por si Gemini necesita hacer 1 o varias consultas seguidas (ej. producto + info tienda)
+    let pasos = 0;
+    while (response.functionCalls && response.functionCalls.length > 0 && pasos < 3) {
+      pasos++;
       const llamada = response.functionCalls[0];
       let resultadoFuncion;
 
@@ -77,7 +87,6 @@ export async function generarRespuestaIA(telefonoCliente, mensajeUsuario) {
         resultadoFuncion = await obtenerInfoTienda();
       }
 
-      // Agregamos la petición de función de la IA y la respuesta de Sheets al historial
       historial.push(response.candidates[0].content);
       historial.push({
         role: 'user',
@@ -91,7 +100,6 @@ export async function generarRespuestaIA(telefonoCliente, mensajeUsuario) {
         ]
       });
 
-      // Pedimos a Gemini que redacte la respuesta final con los datos obtenidos
       response = await ai.models.generateContent({
         model: 'gemini-3.5-flash-lite',
         contents: historial,
@@ -109,6 +117,8 @@ export async function generarRespuestaIA(telefonoCliente, mensajeUsuario) {
     return textoFinal;
   } catch (error) {
     console.error('Error en Gemini:', error);
-    return 'En este momento nuestro sistema está presentando una falla temporal. Por favor intenta de nuevo en unos minutos.';
+    // Si falla, reiniciamos la sesión de ese cliente para que no quede corrupta
+    sesionesClientes.delete(telefonoCliente);
+    return 'En este momento nuestro sistema está presentando una falla temporal. Por favor intenta de nuevo en unos segundos.';
   }
 }
